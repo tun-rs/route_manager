@@ -41,7 +41,7 @@ impl RouteListener {
                 AF_UNSPEC,
                 Some(callback),
                 (sender.as_mut() as *mut _) as *mut _,
-                false,
+                0,
                 &mut handle,
             )
         };
