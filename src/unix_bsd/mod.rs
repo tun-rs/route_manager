@@ -443,7 +443,9 @@ fn sa_size(sa_len: usize) -> usize {
 }
 
 fn deserialize_res_change<F: FnMut(RouteChange)>(mut add_fn: F, msgs_buf: &[u8]) -> io::Result<()> {
-    deserialize_res(
+    // A listener also sees other processes' failed requests; those are not
+    // errors of ours, so skip them rather than fail the listener.
+    parse_route_msgs(
         |rtm_type, route| {
             let route = match rtm_type {
                 RTM_ADD => RouteChange::Add(route),
@@ -454,10 +456,19 @@ fn deserialize_res_change<F: FnMut(RouteChange)>(mut add_fn: F, msgs_buf: &[u8])
             add_fn(route);
         },
         msgs_buf,
+        true,
     )
 }
 
-fn deserialize_res<F: FnMut(u32, Route)>(mut add_fn: F, msgs_buf: &[u8]) -> io::Result<()> {
+fn deserialize_res<F: FnMut(u32, Route)>(add_fn: F, msgs_buf: &[u8]) -> io::Result<()> {
+    parse_route_msgs(add_fn, msgs_buf, false)
+}
+
+fn parse_route_msgs<F: FnMut(u32, Route)>(
+    mut add_fn: F,
+    msgs_buf: &[u8],
+    skip_failed: bool,
+) -> io::Result<()> {
     let mut offset = 0;
     while offset < msgs_buf.len() {
         let buf = &msgs_buf[offset..];
@@ -511,6 +522,9 @@ fn deserialize_res<F: FnMut(u32, Route)>(mut add_fn: F, msgs_buf: &[u8]) -> io::
         }
 
         if rt_hdr.rtm_errno != 0 {
+            if skip_failed {
+                continue;
+            }
             return Err(io::Error::from_raw_os_error(rt_hdr.rtm_errno));
         }
 
@@ -814,6 +828,27 @@ mod route_socket_tests {
             bytes,
         )?;
         Ok(added)
+    }
+
+    /// `message` as the kernel reports it to every routing socket when the
+    /// request failed with `errno`.
+    fn failed(mut message: Vec<u8>, errno: i32) -> Vec<u8> {
+        let offset = std::mem::offset_of!(rt_msghdr, rtm_errno);
+        message[offset..offset + 4].copy_from_slice(&errno.to_ne_bytes());
+        message
+    }
+
+    #[test]
+    fn another_process_failed_request_is_skipped() {
+        let mut bytes = failed(route_add(), libc::EEXIST);
+        bytes.extend(route_add());
+        assert_eq!(added(&bytes).unwrap(), ["198.51.100.0/24"]);
+    }
+
+    #[test]
+    fn a_failed_reply_is_still_an_error() {
+        let err = deserialize_res(|_, _| {}, &failed(route_add(), libc::EEXIST)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
     }
 
     #[test]
@@ -1235,7 +1270,7 @@ mod notification_regression_tests {
     fn interface_notifications_do_not_hide_route_errors() {
         let mut bytes = interface_message(1500);
         bytes.extend_from_slice(&route_error_message(libc::EACCES));
-        let error = deserialize_res_change(|_| panic!("unexpected route"), &bytes).unwrap_err();
+        let error = deserialize_res(|_, _| panic!("unexpected route"), &bytes).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     }
 
@@ -1244,7 +1279,7 @@ mod notification_regression_tests {
         let mut bytes = vec![4, 0, RTM_VERSION as u8, libc::RTM_NEWADDR as u8];
         bytes[..2].copy_from_slice(&4u16.to_ne_bytes());
         bytes.extend_from_slice(&route_error_message(libc::EACCES));
-        let error = deserialize_res_change(|_| panic!("unexpected route"), &bytes).unwrap_err();
+        let error = deserialize_res(|_, _| panic!("unexpected route"), &bytes).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     }
 
