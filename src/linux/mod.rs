@@ -1,7 +1,6 @@
-use libc::RTM_DELROUTE;
 use netlink_packet_core::{
-    NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REQUEST,
+    Emitable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_EXCL, NLM_F_REQUEST,
 };
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -158,7 +157,7 @@ impl RouteManager {
     /// IPv6 dump with the IPv4 routes.
     pub fn list(&mut self) -> io::Result<Vec<Route>> {
         let socket = RouteSocket::new()?;
-        socket.send(&list_route_req(AddressFamily::Unspec))?;
+        socket.send(&list_route_req(AddressFamily::Unspec)?)?;
         let mut buf = vec![0; DUMP_BUF_LEN];
         let mut list = Vec::new();
         loop {
@@ -251,7 +250,7 @@ pub(crate) fn deserialize_res<F: FnMut(RouteChange)>(
         match rx_packet.payload {
             NetlinkPayload::Done(_) => return Ok(true),
             NetlinkPayload::Error(e) => {
-                if e.code.is_none() {
+                if e.is_ack() {
                     return Ok(true);
                 }
                 return Err(e.to_io());
@@ -309,7 +308,8 @@ impl TryFrom<RouteMessage> for Route {
                     pref_source = route_address_to_ip(addr);
                 }
                 RouteAttribute::Via(_) => {}
-                RouteAttribute::NewDestination(_) => {}
+                RouteAttribute::NewDestinationAddress(_) => {}
+                RouteAttribute::NewDestinationLabels(_) => {}
                 RouteAttribute::Preference(_) => {}
                 RouteAttribute::EncapType(_) => {}
                 RouteAttribute::Encap(_) => {}
@@ -423,56 +423,49 @@ impl TryFrom<&Route> for RouteMessage {
     }
 }
 
-pub(crate) fn list_route_req(family: AddressFamily) -> Vec<u8> {
+fn emit_request(packet: NetlinkMessage<RouteNetlinkMessage>) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    packet.emit(&mut buf).map_err(io::Error::other)?;
+    Ok(buf)
+}
+
+pub(crate) fn list_route_req(family: AddressFamily) -> io::Result<Vec<u8>> {
     let mut nl_hdr = NetlinkHeader::default();
     nl_hdr.flags = NLM_F_REQUEST | NLM_F_DUMP;
 
     let mut route_msg = RouteMessage::default();
     route_msg.header.address_family = family;
 
-    let mut packet = NetlinkMessage::new(
+    let packet = NetlinkMessage::new(
         nl_hdr,
         NetlinkPayload::from(RouteNetlinkMessage::GetRoute(route_msg)),
     );
 
-    packet.finalize();
-
-    let mut buf = vec![0; packet.header.length as usize];
-    packet.serialize(&mut buf[..]);
-    buf
+    emit_request(packet)
 }
 
 pub(crate) fn add_route_req(route: &Route) -> io::Result<Vec<u8>> {
     let mut nl_hdr = NetlinkHeader::default();
     nl_hdr.flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
 
-    let mut packet = NetlinkMessage::new(
+    let packet = NetlinkMessage::new(
         nl_hdr,
         NetlinkPayload::from(RouteNetlinkMessage::NewRoute(route.try_into()?)),
     );
 
-    packet.finalize();
-
-    let mut buf = vec![0; packet.header.length as usize];
-    packet.serialize(&mut buf[..]);
-    Ok(buf)
+    emit_request(packet)
 }
 
 pub(crate) fn delete_route_req(route: &Route) -> io::Result<Vec<u8>> {
     let mut nl_hdr = NetlinkHeader::default();
-    nl_hdr.message_type = RTM_DELROUTE;
     nl_hdr.flags = NLM_F_REQUEST | NLM_F_ACK;
 
-    let mut packet = NetlinkMessage::new(
+    let packet = NetlinkMessage::new(
         nl_hdr,
         NetlinkPayload::from(RouteNetlinkMessage::DelRoute(route.try_into()?)),
     );
 
-    packet.finalize();
-
-    let mut buf = vec![0; packet.header.length as usize];
-    packet.serialize(&mut buf[..]);
-    Ok(buf)
+    emit_request(packet)
 }
 
 fn route_address_to_ip(addr: RouteAddress) -> Option<IpAddr> {
@@ -679,6 +672,33 @@ mod tests {
     }
 
     #[test]
+    fn requests_have_expected_headers() {
+        let route = v4_route();
+        for (req, message_type, flags) in [
+            (
+                list_route_req(AddressFamily::Unspec).unwrap(),
+                libc::RTM_GETROUTE,
+                NLM_F_REQUEST | NLM_F_DUMP,
+            ),
+            (
+                add_route_req(&route).unwrap(),
+                libc::RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
+            ),
+            (
+                delete_route_req(&route).unwrap(),
+                libc::RTM_DELROUTE,
+                NLM_F_REQUEST | NLM_F_ACK,
+            ),
+        ] {
+            let packet = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&req).unwrap();
+            assert_eq!(packet.header.length as usize, req.len());
+            assert_eq!(packet.header.message_type, message_type);
+            assert_eq!(packet.header.flags, flags);
+        }
+    }
+
+    #[test]
     fn display_shows_kind_only_when_not_unicast() {
         let route = v6_route();
         assert_eq!(
@@ -698,11 +718,8 @@ mod tests {
     fn batch(payloads: Vec<NetlinkPayload<RouteNetlinkMessage>>) -> Vec<u8> {
         let mut out = Vec::new();
         for payload in payloads {
-            let mut packet = NetlinkMessage::new(NetlinkHeader::default(), payload);
-            packet.finalize();
-            let mut buf = vec![0; packet.header.length as usize];
-            packet.serialize(&mut buf[..]);
-            out.extend_from_slice(&buf);
+            let packet = NetlinkMessage::new(NetlinkHeader::default(), payload);
+            packet.emit(&mut out).unwrap();
         }
         out
     }
@@ -724,6 +741,20 @@ mod tests {
 
     fn done() -> NetlinkPayload<RouteNetlinkMessage> {
         NetlinkPayload::Done(netlink_packet_core::DoneMessage::default())
+    }
+
+    #[test]
+    fn acknowledgements_and_errors_are_distinguished() {
+        let mut error = netlink_packet_core::ErrorMessage::default();
+        let ack = batch(vec![NetlinkPayload::Error(error.clone())]);
+        assert!(deserialize_res(|_| {}, &ack).unwrap());
+
+        error.code = -libc::EPERM;
+        let nack = batch(vec![NetlinkPayload::Error(error)]);
+        assert_eq!(
+            deserialize_res(|_| {}, &nack).unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
     }
 
     #[test]
