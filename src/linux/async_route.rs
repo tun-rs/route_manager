@@ -63,7 +63,7 @@ impl AsyncRouteManager {
     /// as `RouteManager::list` does.
     pub async fn list(&mut self) -> io::Result<Vec<Route>> {
         let mut socket = AsyncRoute::new(RouteSocket::new()?)?;
-        let req = list_route_req(AddressFamily::Unspec);
+        let req = list_route_req(AddressFamily::Unspec)?;
         socket.write_with(|s| s.send(&req)).await?;
         let mut buf = vec![0; DUMP_BUF_LEN];
         let mut list = Vec::new();
