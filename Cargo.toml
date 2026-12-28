@@ -12,7 +12,6 @@ keywords = ["route", "network", "ip"]
 crate-type = ["staticlib", "cdylib", "lib"]
 
 [dependencies]
-libc = "0.2"
 tokio = { version = "1.54", features = [
     "net",
     "macros",
@@ -20,6 +19,9 @@ tokio = { version = "1.54", features = [
     "rt",
 ], optional = true }
 async-io = { version = "2.3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 netlink-packet-route = "1.0.0-rc3"
